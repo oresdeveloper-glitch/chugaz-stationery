@@ -15,6 +15,13 @@ function asyncRoute(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 }
 
+// Mirror a customer account's full current row to the shared overlay so it can
+// be restored on another instance (or after this one's disk is recycled).
+async function rememberAccount(id) {
+  const row = db.prepare('SELECT * FROM users WHERE id=?').get(id);
+  if (row) await sharedUsers.remember(row, { deleted: false });
+}
+
 const AVATAR_DIR = process.env.VERCEL === '1' ? '/tmp/stationery-avatars' : path.join(__dirname, '..', '..', 'uploads', 'avatars');
 try {
   if (!fs.existsSync(AVATAR_DIR)) fs.mkdirSync(AVATAR_DIR, { recursive: true });
@@ -109,6 +116,9 @@ publicRouter.post('/register', asyncRoute(async (req, res) => {
    .run(displayName, clean, cleanPhone, hash, roleId.id);
   userId = Number(info.lastInsertRowid);
  }
+ // Persist the new (or reinstated) account before any email is sent: even if
+ // the customer never verifies, the record must not vanish with this disk.
+ await rememberAccount(userId);
 
  const code = issueVerificationCode(clean);
  const sent = await sendVerificationCode(clean, code);
@@ -120,6 +130,7 @@ publicRouter.post('/register', asyncRoute(async (req, res) => {
  if (sent.reason === 'smtp_not_configured') {
   // Email delivery not set up yet: activate now so the shop stays usable.
   db.prepare("UPDATE users SET status='active' WHERE id=?").run(userId);
+  await rememberAccount(userId);
   audit(userId, 'REGISTER', 'user', userId, { email: clean, verification: 'auto_active_no_smtp', ip });
   const user = db.prepare(`
    SELECT u.id, u.name, u.email, u.phone, u.status, r.name AS role
@@ -156,6 +167,10 @@ publicRouter.post('/verify-email', asyncRoute(async (req, res) => {
   return res.status(400).json({ error: 'Incorrect code — check your email and try again' });
  }
  db.prepare('DELETE FROM email_verifications WHERE email=?').run(clean);
+ // If the account lives only in the shared overlay, restore it instead of
+ // treating this as a lost-account recovery (which would reset its password).
+ const sharedNow = await sharedUsers.overrides();
+ sharedUsers.materialize(sharedNow, clean);
  const user = db.prepare(`
   SELECT u.id, u.name, u.email, u.phone, u.status, u.token_ver, r.name AS role
   FROM users u JOIN roles r ON r.id = u.role_id WHERE u.email = ?
@@ -186,7 +201,8 @@ publicRouter.post('/verify-email', asyncRoute(async (req, res) => {
    SELECT u.id, u.name, u.email, u.phone, u.status, u.token_ver, r.name AS role
    FROM users u JOIN roles r ON r.id = u.role_id WHERE u.email = ?
   `).get(clean);
-  if (!fresh) return res.status(500).json({ error: 'Could not recover the account — try again' });
+  if (!fresh) return res.status(500).json({ error: 'Could not recover the account - try again' });
+  await rememberAccount(fresh.id);
   audit(fresh.id, 'LOGIN_RECOVER', 'user', fresh.id, { email: clean, ip, created: !!created });
   audit(fresh.id, 'VERIFY_EMAIL', 'user', fresh.id, { email: clean, ip, recovered: true });
   res.json({ token: signToken(fresh), user: fresh });
@@ -194,6 +210,7 @@ publicRouter.post('/verify-email', asyncRoute(async (req, res) => {
  }
  if (user.status === 'unverified') db.prepare("UPDATE users SET status='active' WHERE id=?").run(user.id);
  user.status = 'active';
+ await rememberAccount(user.id);
  audit(user.id, 'VERIFY_EMAIL', 'user', user.id, { email: clean, ip });
  res.json({ token: signToken(user), user });
 }));
@@ -237,6 +254,9 @@ async function handleCustomerLogin(req, res) {
  // minutes. Never mint a staff role from the overlay without a verified
  // password, so report a short-lived sync state instead.
  const shared = await sharedUsers.overrides();
+ // Bring back an account that was created on another instance (or lost with a
+ // recycled disk) before deciding the credentials are unknown here.
+ sharedUsers.materialize(shared, clean);
  const overlay = sharedUsers.forRow(shared, { email: clean });
  if (overlay && overlay.deleted) return res.status(401).json({ error: 'Invalid email or password' });
  if (overlay && overlay.role_id != null) {
@@ -266,6 +286,7 @@ async function handleCustomerLogin(req, res) {
       SELECT u.id, u.name, u.email, u.phone, u.password_hash, u.status, u.token_ver, r.name AS role
       FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ?
      `).get(Number(info.lastInsertRowid));
+     await rememberAccount(user.id);
      audit(user.id, 'LOGIN_RESTORE', 'user', user.id, { email: clean, ip });
     }
    } catch (e) { user = null; }
@@ -330,6 +351,7 @@ async function handleCustomerLogin(req, res) {
   } catch (e) { /* merge must never break login */ }
  }
  audit(user.id, 'LOGIN', 'user', user.id, { email: clean, ip });
+ await rememberAccount(user.id);
  clearFailures(key);
  const { password_hash, token_ver, failed_attempts, locked_until, ...safeUser } = user;
  res.json({ token: signToken(user), user: safeUser });
@@ -353,17 +375,18 @@ protectedRouter.get('/me', requireCustomer, (req, res) => {
   res.json({ user });
 });
 
-protectedRouter.post('/me/avatar', requireCustomer, avatarUpload.single('avatar'), (req, res) => {
+protectedRouter.post('/me/avatar', requireCustomer, avatarUpload.single('avatar'), asyncRoute(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'No image uploaded' });
   const rel = saveAvatar(req.user.id, req.file);
   const old = db.prepare('SELECT avatar FROM users WHERE id=?').get(req.user.id);
   db.prepare('UPDATE users SET avatar=? WHERE id=?').run(rel, req.user.id);
   if (old && old.avatar) dropAvatar(old.avatar);
+  await rememberAccount(req.user.id);
   audit(req.user.id, 'UPDATE', 'user', req.user.id, { field: 'avatar' });
   res.json({ ok: true, avatar: rel, avatar_url: rel });
-});
+}));
 
-protectedRouter.put('/me', requireCustomer, (req, res) => {
+protectedRouter.put('/me', requireCustomer, asyncRoute(async (req, res) => {
   const { name, phone, password, current_password } = req.body;
   const u = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
   if (!u) return res.status(404).json({ error: 'User not found' });
@@ -388,19 +411,21 @@ protectedRouter.put('/me', requireCustomer, (req, res) => {
     token = signToken({ ...req.user, token_ver: ver });
   }
   if (fields.length) db.prepare(`UPDATE users SET ${fields.join(',')} WHERE id=?`).run(...params, req.user.id);
+  await rememberAccount(req.user.id);
   audit(req.user.id, 'UPDATE', 'user', Number(req.user.id), { fields: fields.map((f) => f.split('=')[0]), ip: clientIp(req) });
   res.json({ ok: true, ...(token ? { token } : {}) });
-});
+}));
 
 // Kill every other session for this account by bumping token_ver; the caller
 // receives a replacement token that survives the bump.
-protectedRouter.post('/me/logout-all', requireCustomer, (req, res) => {
+protectedRouter.post('/me/logout-all', requireCustomer, asyncRoute(async (req, res) => {
   const u = db.prepare('SELECT token_ver FROM users WHERE id=?').get(req.user.id);
   const ver = ((u && u.token_ver) || 0) + 1;
   db.prepare('UPDATE users SET token_ver=? WHERE id=?').run(ver, req.user.id);
+  await rememberAccount(req.user.id);
   audit(req.user.id, 'UPDATE', 'user', req.user.id, { sessions_revoked: true, shop: true, ip: clientIp(req) });
   res.json({ ok: true, token: signToken({ ...req.user, token_ver: ver }) });
-});
+}));
 
 // ---- addresses ----
 

@@ -1,4 +1,4 @@
-import { getToken, getUser, getDbPin, setDbPin, api, registerOnWrite, deletedRecordHints } from './api';
+import { getToken, getUser, getDbPin, setDbPin, api, apiBase, registerOnWrite, deletedRecordHints } from './api';
 import { deletedProductHints } from './productTombstones';
 
 // Wire the post-write backup hook so fresh rows are folded in before a cold reset.
@@ -73,10 +73,6 @@ function readResetAt() {
 }
 function storeResetAt(n) {
   try { localStorage.setItem(RESET_KEY, String(n)); } catch (_) { /* private mode etc. */ }
-}
-
-function apiBase() {
-  return (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_URL) || '';
 }
 
 function openStore() {

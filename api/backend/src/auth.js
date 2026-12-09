@@ -59,17 +59,25 @@ async function verifyLive(token) {
  } catch {
   return null;
  }
- const row = db.db.prepare(`
-  SELECT u.id, u.name, u.email, u.status, u.token_ver, u.office_id, u.role_id, r.name AS role, o.name AS office
-  FROM users u JOIN roles r ON r.id = u.role_id LEFT JOIN offices o ON o.id = u.office_id WHERE u.id = ?
- `).get(payload.id);
- if (!row) return null;
- // Role the database itself believes, before the cross-instance overlay.
- const dbRoleId = row.role_id;
  // Await the shared overlay so a cold instance cannot answer with a stale
  // role on the very first request of a session.
  let map;
  try { map = await sharedUsers.overrides(); } catch (_) { map = sharedUsers.cached(); }
+ // Restore an account that only exists in the shared overlay (created on
+ // another instance, or lost with a recycled serverless disk) before looking
+ // it up. The token's row id belongs to whatever instance minted it, so a
+ // restored account is found by email and gets this instance's own id.
+ if (payload.email) sharedUsers.materialize(map, payload.email);
+ const userSql = `
+  SELECT u.id, u.name, u.email, u.status, u.token_ver, u.office_id, u.role_id, r.name AS role, o.name AS office
+  FROM users u JOIN roles r ON r.id = u.role_id LEFT JOIN offices o ON o.id = u.office_id`;
+ let row = db.db.prepare(`${userSql} WHERE u.id = ?`).get(payload.id);
+ if (!row && payload.email) {
+  row = db.db.prepare(`${userSql} WHERE u.email = ?`).get(String(payload.email).toLowerCase().trim());
+ }
+ if (!row) return null;
+ // Role the database itself believes, before the cross-instance overlay.
+ const dbRoleId = row.role_id;
  const deleted = sharedUsers.apply(map, row);
  if (deleted || row.status !== 'active') return null;
  if (row.role_id != null) {

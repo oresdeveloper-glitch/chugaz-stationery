@@ -11,6 +11,17 @@ const DELETED_RECORDS_KEY = 'sst_deleted_records';
 const DELETED_TTL_MS = 10 * 60 * 1000;
 const DELETED_MAX = 500;
 
+// A free Hugging Face Space can only host static files, so when the UI is
+// served from *.hf.space it talks to the existing API deployment. Local dev
+// and the Vercel-hosted UI keep using same-origin relative URLs.
+const HF_STATIC_API = 'https://chugaz-stationery.vercel.app';
+export function apiBase() {
+  const configured = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_URL) || '';
+  if (configured) return String(configured).replace(/\/$/, '');
+  if (typeof location !== 'undefined' && /\.hf\.space$/i.test(location.hostname)) return HF_STATIC_API;
+  return '';
+}
+
 function readDeletedRecords() {
   try {
     const rows = JSON.parse(localStorage.getItem(DELETED_RECORDS_KEY) || '[]');
@@ -131,7 +142,7 @@ export function clearShopAuth() {
 
 export async function refreshToken(token) {
   try {
-    const base = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_URL) || '';
+    const base = apiBase();
     const sig = (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) ? AbortSignal.timeout(15000) : undefined;
     // Carry the instance pin: the refresh handler re-reads the live account
     // row, so it must run on the instance that owns this session — a random
@@ -331,7 +342,7 @@ async function request(path, options = {}, shop = false) {
     options.body = JSON.stringify(options.body);
   }
 
-  const base = (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_URL) || '';
+  const base = apiBase();
   const url = `${base}/api${shop ? '/shop' : ''}${path}`;
   // Auth endpoints never get the 401-retry/refresh treatment (a 401 there is
   // a real credential answer), but they DO get instance affinity: login must

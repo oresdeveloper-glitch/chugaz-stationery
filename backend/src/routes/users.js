@@ -17,6 +17,7 @@ router.get('/', requireRole('manager', 'admin'), async (req, res) => {
  const roles = new Map(db.prepare('SELECT id, name FROM roles').all().map((r) => [r.id, r.name]));
  const offices = new Map(db.prepare('SELECT id, name FROM offices').all().map((o) => [o.id, o.name]));
  const shared = await sharedUsers.overrides();
+ sharedUsers.materialize(shared);
  const rows = db.prepare(`
   SELECT u.id, u.name, u.email, u.status, u.created_at, u.office_id, u.role_id, r.name AS role, o.name AS office
   FROM users u JOIN roles r ON r.id = u.role_id LEFT JOIN offices o ON o.id = u.office_id ORDER BY u.id
@@ -48,7 +49,8 @@ router.post('/', requireRole('admin'), asyncRoute(async (req, res) => {
   const info = db.prepare('INSERT INTO users (name, email, password_hash, role_id, office_id) VALUES (?,?,?,?,?)')
    .run(name, check.clean, hash, role_id, office_id ? Number(office_id) : null);
    forget('users', identityKeys('users', { email: check.clean }));
-   await sharedUsers.remember({ email: check.clean }, { name, role_id: Number(role_id), status: 'active', office_id: office_id ? Number(office_id) : null, deleted: false });
+   const created = db.prepare('SELECT * FROM users WHERE id=?').get(Number(info.lastInsertRowid));
+   await sharedUsers.remember(created || { email: check.clean }, { deleted: false });
    audit(req.user.id, 'CREATE', 'user', Number(info.lastInsertRowid), { email: check.clean });
   res.status(201).json({ id: Number(info.lastInsertRowid) });
   } catch (e) {
@@ -77,14 +79,14 @@ router.put('/:id', requireRole('admin'), async (req, res) => {
   db.prepare('UPDATE users SET name=?, email=?, role_id=?, status=?, office_id=? WHERE id=?')
    .run(name ?? u.name, (email ?? u.email).toLowerCase().trim(), role_id ?? u.role_id, status ?? u.status, office_id === undefined ? u.office_id : (office_id ? Number(office_id) : null), req.params.id);
  }
- forget('users', identityKeys('users', { email: (email ?? u.email) }));
- await sharedUsers.remember({ email: (email ?? u.email) }, {
-  name: name ?? u.name,
-  role_id: Number(role_id ?? u.role_id),
-  status: status ?? u.status,
-  office_id: office_id === undefined ? u.office_id : (office_id ? Number(office_id) : null),
-  deleted: false,
- });
+ const newEmail = (email ?? u.email).toLowerCase().trim();
+ const emailChanged = String(u.email || '').toLowerCase().trim() !== newEmail;
+ const updated = db.prepare('SELECT * FROM users WHERE id=?').get(req.params.id);
+ forget('users', identityKeys('users', { email: newEmail }));
+ // The email is the overlay identity: tombstone the old address so another
+ // instance cannot restore the account under its previous login.
+ if (emailChanged) await sharedUsers.remember({ email: u.email }, { deleted: true });
+ await sharedUsers.remember(updated || { email: newEmail }, { deleted: false });
  audit(req.user.id, 'UPDATE', 'user', Number(req.params.id), { fields: Object.keys(req.body) });
  res.json({ ok: true });
 });

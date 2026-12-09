@@ -1,4 +1,14 @@
-﻿# CHUGAZ STATIONERY — POS & Inventory
+﻿---
+title: CHUGAZ STATIONERY
+emoji: 🛒
+colorFrom: blue
+colorTo: green
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
+# CHUGAZ STATIONERY — POS & Inventory
 
 Point of sale, stock control and online orders for CHUGAZ STATIONERY, Mbeya.
 
@@ -30,6 +40,13 @@ instructions are configured at runtime in Admin → Settings. Env vars you
 may set: `PORT`, `DB_PATH`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`,
 and the `SMTP_*` family.
 
+On a Hugging Face Space set these secrets so accounts stay permanent even
+when the Space restarts:
+
+- `HF_TOKEN` — a write token, used to mirror account records into the
+  `chugaz/chugaz-shop-data` dataset (override with `HF_DATA_REPO`).
+- `JWT_SECRET` — a fixed secret (16+ characters) shared by all instances.
+
 ## Test logins (fresh database)
 
 | Role    | Email               | Password    |
@@ -54,3 +71,10 @@ The database is one SQLite file (`backend/data/stationery.db`). On Vercel it
 sits in `/tmp`, so each serverless instance starts empty — the app seeds the
 catalog on boot and staff browsers keep a rolling backup that is merged back
 after a reset.
+
+Accounts are different: every created user (staff or customer) is mirrored
+to the shared account store and re-created on any instance that is missing it,
+so accounts persist like the admin account and only disappear when an admin
+deletes them. On Hugging Face this store is a dataset repo configured with
+`HF_TOKEN`; on other deployments the Vercel Blob overlay is used when its
+store is active.

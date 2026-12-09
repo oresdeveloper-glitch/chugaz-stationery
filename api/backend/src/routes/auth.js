@@ -15,13 +15,18 @@ function asyncRoute(fn) {
 }
 
 async function findUserByEmail(email) {
+ const clean = String(email).toLowerCase().trim();
+ // Restore an account that was created on another instance (or lost with a
+ // recycled disk) before deciding it does not exist here. Without this a
+ // staff account only survived on the instance that created it.
+ const map = await sharedUsers.overrides();
+ sharedUsers.materialize(map, clean);
  const row = db.prepare(`
   SELECT u.id, u.name, u.email, u.phone, u.password_hash, u.status, u.token_ver, u.failed_attempts, u.locked_until, u.office_id, u.role_id, r.name AS role, o.name AS office
   FROM users u JOIN roles r ON r.id = u.role_id LEFT JOIN offices o ON o.id = u.office_id WHERE u.email = ?
- `).get(String(email).toLowerCase().trim());
+ `).get(clean);
  if (!row) return row;
  const dbRoleId = row.role_id;
- const map = await sharedUsers.overrides();
  if (sharedUsers.apply(map, row)) return null; // deleted on another instance
  // The overlay says this account's role changed on another instance but this
  // database has not caught up. Verifying the password here would let a stale
@@ -176,20 +181,23 @@ router.post('/login-2fa', asyncRoute(async (req, res) => {
 // the live account row (active + token_ver match) must all hold. The pin
 // header is honoured by the affinity layer so the row check runs on the
 // instance that actually owns this session.
-router.post('/refresh', (req, res) => {
+router.post('/refresh', asyncRoute(async (req, res) => {
  const header = req.headers.authorization || '';
  const token = header.startsWith('Bearer ') ? header.slice(7) : null;
  if (!token) return res.status(401).json({ error: 'Authentication required' });
  const payload = verifyForRefresh(token);
  if (!payload) return res.status(401).json({ error: 'Session expired — sign in again' });
- const row = db.prepare(`
+ let map = sharedUsers.cached();
+ try { map = await sharedUsers.overrides(); } catch (_) {}
+ if (payload.email) sharedUsers.materialize(map, payload.email);
+ const userSql = `
   SELECT u.id, u.name, u.email, u.phone, u.status, u.token_ver, u.office_id, u.role_id, r.name AS role, o.name AS office
-  FROM users u JOIN roles r ON r.id = u.role_id LEFT JOIN offices o ON o.id = u.office_id WHERE u.id = ?
- `).get(payload.id);
+  FROM users u JOIN roles r ON r.id = u.role_id LEFT JOIN offices o ON o.id = u.office_id`;
+ let row = db.prepare(`${userSql} WHERE u.id = ?`).get(payload.id);
+ if (!row && payload.email) row = db.prepare(`${userSql} WHERE u.email = ?`).get(String(payload.email).toLowerCase().trim());
  if (!row) return res.status(401).json({ error: 'Session expired — sign in again' });
  const dbRoleId = row.role_id;
- try { sharedUsers.overrides().catch(() => {}); } catch (_) {}
- const deleted = sharedUsers.apply(sharedUsers.cached(), row);
+ const deleted = sharedUsers.apply(map, row);
  if (deleted || row.status !== 'active' || (row.token_ver ?? 0) !== (payload.ver ?? 0)) {
   return res.status(401).json({ error: 'Session expired — sign in again' });
  }
@@ -204,17 +212,19 @@ router.post('/refresh', (req, res) => {
   return res.status(401).json({ error: 'Account role is syncing — sign in again in a moment', code: 'ROLE_SYNCING' });
  }
  res.json({ token: signToken(row, { orig: payload.orig || payload.iat }) });
-});
+}));
 
 // Kill every other session for this account by bumping token_ver; the caller
 // receives a replacement token that survives the bump.
-router.post('/logout-all', requireAuth, (req, res) => {
+router.post('/logout-all', requireAuth, asyncRoute(async (req, res) => {
  const u = db.prepare('SELECT token_ver FROM users WHERE id=?').get(req.user.id);
  const ver = ((u && u.token_ver) || 0) + 1;
  db.prepare('UPDATE users SET token_ver=? WHERE id=?').run(ver, req.user.id);
+ const fresh = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
+ await sharedUsers.remember(fresh || { email: req.user.email }, { deleted: false });
  audit(req.user.id, 'UPDATE', 'user', req.user.id, { sessions_revoked: true, ip: clientIp(req) });
  res.json({ ok: true, token: signToken({ ...req.user, token_ver: ver }) });
-});
+}));
 
 router.get('/me', requireAuth, async (req, res) => {
  const row = db.prepare(`
@@ -232,7 +242,7 @@ router.get('/me', requireAuth, async (req, res) => {
  res.json({ user: row });
 });
 
-router.put('/password', requireAuth, (req, res) => {
+router.put('/password', requireAuth, asyncRoute(async (req, res) => {
  const { current, next } = req.body;
  if (!current || !next) return res.status(400).json({ error: 'Current and new password are required' });
  const pol = passwordPolicy(next, { email: req.user.email, name: req.user.name });
@@ -245,9 +255,11 @@ router.put('/password', requireAuth, (req, res) => {
  }
  const ver = (u.token_ver ?? 0) + 1;
  db.prepare('UPDATE users SET password_hash=?, token_ver=? WHERE id=?').run(hashPassword(String(next)), ver, req.user.id);
+ const fresh = db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id);
+ await sharedUsers.remember(fresh || { email: req.user.email }, { deleted: false });
  audit(req.user.id, 'CHANGE_PASSWORD', 'user', req.user.id, { ip: clientIp(req), sessions_revoked: true });
  // Fresh token so this session survives; every OTHER session is now revoked.
  res.json({ ok: true, token: signToken({ ...req.user, token_ver: ver }) });
-});
+}));
 
 module.exports = router;

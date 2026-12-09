@@ -627,13 +627,17 @@ router.post('/restore-merge', requireRole('admin', 'manager', 'cashier', 'clerk'
    // Re-apply the shared account overlay on top of everything the snapshot just
    // wrote. This repairs any row whose role was reverted by a stale merge.
    try {
+    // The snapshot may be older than an account created on another instance:
+    // restore any missing account from the authoritative overlay first.
+    const liveAccounts = await sharedUsers.overrides(true).catch(() => sharedAccounts);
+    sharedUsers.materialize(liveAccounts);
     const findUser = db.prepare('SELECT id, role_id, status, name, office_id FROM users WHERE email = ?');
     const setRole = db.prepare('UPDATE users SET role_id = ? WHERE id = ?');
     const setStatus = db.prepare('UPDATE users SET status = ? WHERE id = ?');
     const setName = db.prepare('UPDATE users SET name = ? WHERE id = ?');
     const setOffice = db.prepare('UPDATE users SET office_id = ? WHERE id = ?');
     let fixed = 0;
-    for (const o of Object.values(sharedAccounts || {})) {
+    for (const o of Object.values(liveAccounts || {})) {
      if (!o || !o.email || o.deleted) continue;
      const u = findUser.get(String(o.email).toLowerCase().trim());
      if (!u) continue;
