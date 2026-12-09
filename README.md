@@ -40,6 +40,12 @@ instructions are configured at runtime in Admin → Settings. Env vars you
 may set: `PORT`, `DB_PATH`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`,
 and the `SMTP_*` family.
 
+The free static frontend is republished automatically on every push to `main`
+by `.github/workflows/deploy-hf-static.yml`. It requires the GitHub secret
+`HF_TOKEN`; the current target Space is `DEVELOPER-1233/chugaz-stationery`.
+Free Hugging Face accounts cannot run Docker/Gradio Spaces, so the API is
+still served from Vercel until the account is upgraded to Pro.
+
 On a Hugging Face Space set these secrets so accounts stay permanent even
 when the Space restarts:
 
