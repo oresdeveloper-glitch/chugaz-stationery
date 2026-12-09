@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, HashRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { useState, useEffect, lazy, Suspense } from 'react';
 import { getUser, clearAuth, isSessionValid, api, getDbPin, lastSyncVersion, pinAffinity } from './lib/api';
 import { dbKeepInit, convergeInstances, knownCounts, canKeep } from './lib/dbkeep';
@@ -61,6 +61,12 @@ function RequireAuth({ children }) {
 }
 
 const g = (min, node) => <RequireRole min={min}>{node}</RequireRole>;
+
+// Free Hugging Face static Spaces have no server-side SPA fallback: deep links
+// like /products would 404. Hash routing keeps every route on /#/... there,
+// while Vercel and local dev keep clean URLs.
+const isHfStatic = typeof location !== 'undefined' && /\.hf\.space$/i.test(location.hostname);
+const AppRouter = isHfStatic ? HashRouter : BrowserRouter;
 
 export default function App() {
   useEffect(() => {
@@ -243,7 +249,7 @@ export default function App() {
   }, []);
   return (
     <ToastProvider>
-      <BrowserRouter>
+      <AppRouter>
         <Suspense fallback={<RouteLoading />}>
         <Routes>
         <Route path="/login" element={<Login />} />
@@ -289,7 +295,7 @@ export default function App() {
         <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
         </Suspense>
-      </BrowserRouter>
+      </AppRouter>
     </ToastProvider>
   );
 }
